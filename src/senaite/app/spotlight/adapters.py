@@ -27,14 +27,9 @@ except ImportError:  # pragma: no cover
     from HTMLParser import HTMLParser
     html_unescape = HTMLParser().unescape
 
-from Acquisition import aq_base
 from bika.lims import api
 from bika.lims.api import APIError
-from bika.lims.api.security import check_permission
 from Missing import Missing
-from Products.CMFCore.interfaces import IContentish
-from Products.CMFCore.interfaces import IFolderish
-from Products.CMFCore.permissions import View
 from Products.ZCatalog.Catalog import CatalogError
 from Products.ZCTextIndex.ParseTree import ParseError
 from Products.ZCTextIndex.ZCTextIndex import ZCTextIndex
@@ -65,10 +60,11 @@ SEARCHABLE_TEXT_INDEXES = [
 # Hard cap to protect the server, regardless of the configured value.
 MAX_RESULTS = 50
 
-# The top level folders (Clients, Worksheets, Setup, Analysis Services, ...)
-# are not in any of the SENAITE catalogs. They are matched directly against
-# the term and mixed into the results under this pseudo catalog
-FOLDERS = {"name": u"folders", "label": u"Folders"}
+# The setup folders listed in the LIMS setup (Analysis Services, Sample
+# Types, ...) are not in any of the SENAITE catalogs, only in the
+# `portal_catalog`. They are matched against the term and mixed into the
+# results under this pseudo catalog
+SETUP_FOLDERS = {"name": u"setup_folders", "label": u"Setup Folders"}
 
 # Maximum number of brains scored per catalog when ranking by relevance. This
 # bounds the (cheap, metadata-only) scoring work; matches beyond this cap are
@@ -130,10 +126,10 @@ class SpotlightSearchAdapter(object):
             for brain in brains[:CANDIDATE_LIMIT]:
                 candidates.append((brain, catalog))
 
-        # mix in the matching top level folders for an unscoped search
+        # mix in the matching setup folders for an unscoped search
         if term and not scoped and not state and not is_client_only_user():
-            for folder in search_folders(term):
-                candidates.append((folder, FOLDERS))
+            for brain in search_setup_folders(term):
+                candidates.append((brain, SETUP_FOLDERS))
 
         # rank by relevance for a real term (cheap metadata only); for browse
         # keep the catalog's own title-sorted order
@@ -185,50 +181,33 @@ def search_brains(catalog, term, limit, state=None):
         return []
 
 
-def get_attribute(brain_or_object, attr):
-    """Return the value of the attribute without acquiring it from a parent
-
-    Works for brains (metadata) as for objects, where accessors are called
-    """
-    value = getattr(aq_base(brain_or_object), attr, None)
-    if value is None or isinstance(value, Missing):
-        return None
-    if callable(value):
-        value = getattr(brain_or_object, attr)()
-    return value
-
-
 def get_metadata(brain, attr):
     """Read brain metadata as lowercased unicode without waking the object
     """
-    value = get_attribute(brain, attr)
-    if not value:
+    value = getattr(brain, attr, None)
+    if not value or isinstance(value, Missing):
         return u""
     return api.safe_unicode(value).lower()
 
 
-def get_top_level_folders():
-    """Return the folders of the portal and of both setup folders
+def get_setup_folder_brains():
+    """Return the brains of the folders listed in the LIMS setup
+
+    These are the folders inside both setup objects. The search is
+    restricted, so the catalog leaves out the folders the user cannot view
     """
-    portal = api.get_portal()
-    containers = [portal, api.get_setup(), api.get_senaite_setup()]
-    for container in containers:
-        for obj in container.objectValues():
-            if IFolderish.providedBy(obj) and IContentish.providedBy(obj):
-                yield obj
+    paths = map(api.get_path, [api.get_setup(), api.get_senaite_setup()])
+    query = {"path": {"query": paths, "depth": 1}}
+    return api.search(query, catalog="portal_catalog")
 
 
-def search_folders(term):
-    """Return the top level folders the user can view that match the term
+def search_setup_folders(term):
+    """Return the brains of the setup folders that match the term
     """
     term = api.safe_unicode(term).lower()
     tokens = [token for token in term.split() if token]
-    for folder in get_top_level_folders():
-        if not relevance_score(folder, term, tokens):
-            continue
-        if not check_permission(View, folder):
-            continue
-        yield folder
+    return filter(lambda brain: relevance_score(brain, term, tokens),
+                  get_setup_folder_brains())
 
 
 def length_bonus(value):
@@ -539,7 +518,9 @@ def get_brain_info(brain, catalog=None):
 
     # secondary identifier to disambiguate same-named results (e.g. clients
     # sharing a name). Read from brain metadata when available (no wakeup).
-    secondary_id = get_attribute(brain, "getClientID")
+    secondary_id = getattr(brain, "getClientID", None)
+    if isinstance(secondary_id, Missing):
+        secondary_id = None
 
     return {
         "id": api.get_id(brain),
