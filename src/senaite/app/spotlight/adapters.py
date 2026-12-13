@@ -36,6 +36,7 @@ from Products.ZCTextIndex.ZCTextIndex import ZCTextIndex
 from senaite.app.spotlight import logger
 from senaite.app.spotlight.controlpanel import get_config
 from senaite.app.spotlight.controlpanel import get_searchable_catalogs
+from senaite.app.spotlight.controlpanel import is_client_only_user
 from senaite.app.spotlight.interfaces import ISpotlightSearchAdapter
 from senaite.core.api.catalog import to_searchable_text_qs
 from zope.interface import implementer
@@ -58,6 +59,12 @@ SEARCHABLE_TEXT_INDEXES = [
 
 # Hard cap to protect the server, regardless of the configured value.
 MAX_RESULTS = 50
+
+# The setup folders listed in the LIMS setup (Analysis Services, Sample
+# Types, ...) are not in any of the SENAITE catalogs, only in the
+# `portal_catalog`. They are matched against the term and mixed into the
+# results under this pseudo catalog
+SETUP_FOLDERS = {"name": u"setup_folders", "label": u"Setup Folders"}
 
 # Maximum number of brains scored per catalog when ranking by relevance. This
 # bounds the (cheap, metadata-only) scoring work; matches beyond this cap are
@@ -119,6 +126,11 @@ class SpotlightSearchAdapter(object):
             for brain in brains[:CANDIDATE_LIMIT]:
                 candidates.append((brain, catalog))
 
+        # mix in the matching setup folders for an unscoped search
+        if term and not scoped and not state and not is_client_only_user():
+            for brain in search_setup_folders(term):
+                candidates.append((brain, SETUP_FOLDERS))
+
         # rank by relevance for a real term (cheap metadata only); for browse
         # keep the catalog's own title-sorted order
         ranked = rank_candidates(candidates, term) if term else candidates
@@ -176,6 +188,26 @@ def get_metadata(brain, attr):
     if not value or isinstance(value, Missing):
         return u""
     return api.safe_unicode(value).lower()
+
+
+def get_setup_folder_brains():
+    """Return the brains of the folders listed in the LIMS setup
+
+    These are the folders inside both setup objects. The search is
+    restricted, so the catalog leaves out the folders the user cannot view
+    """
+    paths = map(api.get_path, [api.get_setup(), api.get_senaite_setup()])
+    query = {"path": {"query": paths, "depth": 1}}
+    return api.search(query, catalog="portal_catalog")
+
+
+def search_setup_folders(term):
+    """Return the brains of the setup folders that match the term
+    """
+    term = api.safe_unicode(term).lower()
+    tokens = [token for token in term.split() if token]
+    return filter(lambda brain: relevance_score(brain, term, tokens),
+                  get_setup_folder_brains())
 
 
 def length_bonus(value):
